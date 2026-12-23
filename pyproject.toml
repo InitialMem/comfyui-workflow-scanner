@@ -1,0 +1,18 @@
+[project]
+name = "comfyui-workflow-scanner"
+version = "0.1.0"
+description = "Offline ComfyUI workflow image scanner"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dependencies = ["Pillow>=11,<13", "PySide6-Essentials>=6.8,<7"]
+
+[project.scripts]
+comfyui-workflow-scanner = "comfyui_workflow_scanner:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<9", "pytest-qt>=4.4,<5", "pyinstaller>=6.12,<7"]
+
+[build-system]
+requires = ["uv_build>=0.11.7,<0.12.0"]
+build-backend = "uv_build"
