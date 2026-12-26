@@ -14,7 +14,9 @@ Scan PNG, JPG/JPEG, and WebP images for embedded ComfyUI canvas workflows or exe
 
 ## Common tasks
 
-- Drop in an image folder or choose **浏览…** (Browse). Select the formats and click **开始扫描** (Start scan). Filter by detection status, search by filename, or sort the results.
+- Drop in an image folder or choose **浏览…** (Browse). Select the formats and click **开始扫描** (Start scan). Filter by detection status and sort the results.
+- Search by **文件名** (Filename) or switch to **生成参数** (Generation parameters) to search recognized prompts, models, LoRAs, seed, steps, CFG, or sampler. Enter a case-insensitive keyword or fragment. The detection status filter still applies when you clear the search.
+- Check **监听所选目录** (Watch selected directory) to pick up new and overwritten images once writes settle and remove deleted images. Watching starts after a successful scan of the selected folder, formats, and subfolder setting. Scan again after changing any of these options. Uncheck to stop watching and keep the current results. Watching is off each time you open the app.
 - Click an image for details and parameters, or double-click for a large preview. In the preview, scroll to zoom and hold the left mouse button to drag the image. Drag an original image containing a canvas workflow onto ComfyUI, or export its canvas JSON and load that. Images with execution data only can be used with the API.
 - Hold Ctrl to select individual images, Shift to select a range, or press Ctrl+A in the gallery to select all filtered results. Copy original images or batch export canvas workflows and execution data.
 

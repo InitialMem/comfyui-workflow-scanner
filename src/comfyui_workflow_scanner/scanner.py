@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from PIL import Image
+
+from .parameters import parameter_search_values
 
 
 class DetectionStatus(StrEnum):
@@ -26,6 +29,10 @@ class SourceRevision(NamedTuple):
     mtime_ns: int | None
     file_identity: tuple[int, int, int] | None
 
+    @classmethod
+    def for_path(cls, path: Path, size_bytes, mtime_ns, file_identity) -> SourceRevision:
+        return cls(normcase(abspath(path)), size_bytes, mtime_ns, file_identity)
+
 
 @dataclass(frozen=True)
 class ScanResult:
@@ -37,11 +44,12 @@ class ScanResult:
     size_bytes: int | None = None
     mtime_ns: int | None = None
     file_identity: tuple[int, int, int] | None = None
+    parameter_values: tuple[str, ...] = ()
+    read_deferred: bool = False
 
     @cached_property
     def revision(self) -> SourceRevision:
-        return SourceRevision(normcase(abspath(self.path)), self.size_bytes,
-                              self.mtime_ns, self.file_identity)
+        return SourceRevision.for_path(self.path, self.size_bytes, self.mtime_ns, self.file_identity)
 
 
 def _position(pos):
@@ -82,6 +90,11 @@ def _file_identity(stat):
     return stat.st_dev, stat.st_ino, stat.st_ctime_ns
 
 
+def source_revision(path: Path) -> SourceRevision:
+    stat = path.stat()
+    return SourceRevision.for_path(path, stat.st_size, stat.st_mtime_ns, _file_identity(stat))
+
+
 def require_current(result: ScanResult) -> None:
     message = "源文件已变化或无法访问，请重新扫描"
     try:
@@ -107,7 +120,31 @@ def inspect_image(path: Path) -> ScanResult:
         return ScanResult(path, DetectionStatus.ERROR, str(exc))
     result = _inspect(path)
     return replace(result, size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns,
-                   file_identity=_file_identity(stat))
+                   file_identity=_file_identity(stat),
+                   parameter_values=parameter_search_values(result.prompt or {}))
+
+
+def _read_blocked_by_writer(path: Path, error: Exception) -> bool:
+    if os.name != "nt" or not isinstance(error, OSError):
+        return False
+    sharing_errors = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    if (code := getattr(error, "winerror", None)) is not None:
+        return code in sharing_errors
+    if not isinstance(error, PermissionError):
+        return False
+
+    # Python's CRT-backed file open can report a sharing violation as plain EACCES.
+    # A native read probe distinguishes it from a persistent permission error.
+    from _winapi import CloseHandle, CreateFile, GENERIC_READ, OPEN_EXISTING
+
+    share_read_write_delete = 7
+    try:
+        handle = CreateFile(str(path), GENERIC_READ, share_read_write_delete, 0, OPEN_EXISTING, 0, 0)
+    except OSError as exc:
+        return exc.winerror in sharing_errors
+    CloseHandle(handle)
+    # The writer may have released its lock between the failed read and the probe.
+    return True
 
 
 def _field(raw, label, valid):
@@ -159,7 +196,7 @@ def _inspect(path: Path) -> ScanResult:
             return ScanResult(path, DetectionStatus.PROMPT, prompt=prompt)
         return ScanResult(path, DetectionStatus.NONE)
     except Exception as exc:
-        return ScanResult(path, DetectionStatus.ERROR, str(exc))
+        return ScanResult(path, DetectionStatus.ERROR, str(exc), read_deferred=_read_blocked_by_writer(path, exc))
 
 
 FORMATS = {"PNG": {".png"}, "JPG/JPEG": {".jpg", ".jpeg"}, "WebP": {".webp"}}
@@ -178,24 +215,33 @@ class Traversal:
         return "没有匹配的图片" if self.has_entries else "目录为空"
 
 
-def image_paths(directory: Path, extensions: set[str], recursive: bool, traversal: Traversal):
-    pending = [directory.absolute()]
-    while pending:
-        folder = pending.pop()
-        try:
-            entries = list(folder.iterdir())
-        except OSError:
-            traversal.inaccessible = folder
-            continue
-        for path in entries:
-            traversal.has_entries = True
+@dataclass(frozen=True)
+class ScanScope:
+    directory: Path
+    extensions: frozenset[str]
+    recursive: bool
+
+    def __post_init__(self):
+        object.__setattr__(self, "directory", self.directory.absolute())
+
+    def paths(self, traversal: Traversal):
+        pending = [self.directory]
+        while pending:
+            folder = pending.pop()
             try:
-                if path.is_symlink() or path.is_junction():
-                    continue
-                if path.is_dir():
-                    if recursive:
-                        pending.append(path)
-                elif path.suffix.casefold() in extensions and path.is_file():
-                    yield path
+                entries = list(folder.iterdir())
             except OSError:
-                traversal.inaccessible = path
+                traversal.inaccessible = folder
+                continue
+            for path in entries:
+                traversal.has_entries = True
+                try:
+                    if path.is_symlink() or path.is_junction():
+                        continue
+                    if path.is_dir():
+                        if self.recursive:
+                            pending.append(path)
+                    elif path.suffix.casefold() in self.extensions and path.is_file():
+                        yield path
+                except OSError:
+                    traversal.inaccessible = path

@@ -12,10 +12,11 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QVBoxLayout, QWidget)
 
 from .details import Details
+from .directory_watch import DirectoryWatch
 from .gallery import Gallery, MAX_SIZE, NAME_ROLE, SIZE_ROLE, TIME_ROLE
 from . import preferences
 from .output import copy_images, export_json, show_report
-from .scanner import DetectionStatus, FORMATS, Traversal, image_paths
+from .scanner import DetectionStatus, FORMATS, ScanScope, Traversal
 from .scan_session import ScanSession
 from .thumbnails import CacheClearJob, ThumbnailCache
 
@@ -55,6 +56,8 @@ class MainWindow(QMainWindow):
         for option in [*self.formats.values(), self.recursive]:
             option.setChecked(True)
             options.addWidget(option)
+        self.watch_directory = QCheckBox("监听所选目录")
+        options.addWidget(self.watch_directory)
         options.addStretch()
         self.theme = QComboBox()
         self.theme.setAccessibleName("主题")
@@ -77,9 +80,13 @@ class MainWindow(QMainWindow):
         row.addWidget(QLabel("缩略图大小"))
         row.addWidget(self.thumbnail_size)
         self.scan_session = None
+        self.scan_scope = None
         self.scan_timer = QTimer(self)
         self.scan_timer.setInterval(25)
         self.scan_timer.timeout.connect(self.drain_pending)
+        self.watch_session = None
+        self.watch_timer = QTimer(self, interval=100)
+        self.watch_timer.timeout.connect(self.drain_watch)
         self.counts = Counter()
         layout = QVBoxLayout()
         layout.addLayout(row)
@@ -88,6 +95,10 @@ class MainWindow(QMainWindow):
         self.preference_warning.hide()
         layout.addWidget(self.preference_warning)
         layout.addWidget(self.summary)
+        self.watch_status = QLabel()
+        self.watch_status.setWordWrap(True)
+        self.watch_status.hide()
+        layout.addWidget(self.watch_status)
         filters = QHBoxLayout()
         self.status_group = QButtonGroup(self)
         self.status_buttons = {}
@@ -99,10 +110,16 @@ class MainWindow(QMainWindow):
             filters.addWidget(button)
         self.status_buttons["全部"].setChecked(True)
         self.status_group.buttonClicked.connect(self.filter_results)
+        self.search_mode = QComboBox()
+        self.search_mode.setAccessibleName("搜索范围")
+        self.search_mode.addItem("文件名", False)
+        self.search_mode.addItem("生成参数", True)
+        filters.addWidget(self.search_mode)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索文件名")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter_results)
+        self.search_mode.currentIndexChanged.connect(self.filter_results)
         filters.addWidget(self.search)
         self.sort_field = QComboBox()
         self.sort_field.setAccessibleName("排序依据")
@@ -117,7 +134,7 @@ class MainWindow(QMainWindow):
             filters.addWidget(combo)
         self.sort_results()
         layout.addLayout(filters)
-        self.no_matches = QLabel("没有匹配的图片，请调整状态或文件名")
+        self.no_matches = QLabel("没有匹配的图片，请调整状态或搜索关键词")
         self.no_matches.hide()
         layout.addWidget(self.no_matches)
         self.details = Details(self.results)
@@ -152,9 +169,13 @@ class MainWindow(QMainWindow):
         root.setLayout(layout)
         self.setCentralWidget(root)
         self.restore_preferences()
+        self.watch_directory.toggled.connect(self.update_watch)
+        self.directory.textChanged.connect(self.invalidate_watch_scope)
+        self.recursive.toggled.connect(self.invalidate_watch_scope)
         self.theme.currentTextChanged.connect(self.save_preferences)
         for option in self.formats.values():
             option.toggled.connect(self.save_preferences)
+            option.toggled.connect(self.invalidate_watch_scope)
         self.directory.editingFinished.connect(self.save_preferences)
 
     def clear_thumbnail_cache(self):
@@ -267,23 +288,27 @@ class MainWindow(QMainWindow):
         except OSError:
             self.summary.setText(f"无法访问：{directory}")
             return
-        extensions = {ext for label, box in self.formats.items() if box.isChecked()
-                      for ext in FORMATS[label]}
+        extensions = frozenset(ext for label, box in self.formats.items() if box.isChecked()
+                               for ext in FORMATS[label])
         if not extensions:
             self.summary.setText("请至少选择一种图片格式")
             return
         self.cancel_scan()
+        self.stop_watch()
         self.results.clear()
         self.counts = Counter()
         self.update_summary(ScanState.RUNNING)
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.traversal = Traversal()
-        paths = image_paths(directory, extensions, self.recursive.isChecked(), self.traversal)
-        self.scan_session = ScanSession(paths)
+        self.scan_scope = ScanScope(directory, extensions, self.recursive.isChecked())
+        self.scan_session = ScanSession(self.scan_scope.paths(self.traversal))
         self.scan_timer.start()
+        self.update_watch()
 
     def closeEvent(self, event):
+        self.scan_scope = None
+        self.stop_watch()
         self.details.clear()
         self.save_preferences()
         self.cancel_scan()
@@ -307,10 +332,43 @@ class MainWindow(QMainWindow):
     def add_scan_batch(self, batch):
         if not batch:
             return
-        for result in batch:
-            self.counts[result.status] += 1
+        self.counts.update(result.status for result in batch)
         self.results.add_results(batch)
         self.update_summary(ScanState.RUNNING)
+
+    def invalidate_watch_scope(self):
+        self.scan_scope = None
+        self.update_watch()
+
+    def stop_watch(self):
+        self.watch_timer.stop()
+        if self.watch_session is not None:
+            self.watch_session.stop()
+            self.watch_session = None
+
+    def update_watch(self):
+        enabled = self.watch_directory.isChecked()
+        self.watch_status.setVisible(enabled)
+        if not enabled or self.scan_scope is None or self.scan_session is not None:
+            self.stop_watch()
+            self.watch_status.setText("扫描成功后开始监听")
+        elif self.watch_session is None:
+            self.watch_session = DirectoryWatch(self.scan_scope, self.results.watched_revisions())
+            self.watch_status.setText("监听中")
+            self.watch_timer.start()
+
+    def drain_watch(self):
+        if self.watch_session is not None:
+            changes, inaccessible = self.watch_session.drain()
+            if changes:
+                previous = self.results.apply_watch_changes(changes)
+                self.counts.subtract(result.status for result in previous)
+                self.counts.update(result.status for result in changes.values() if result is not None)
+                self.details.show_selection()
+                self.update_summary(ScanState.FINISHED)
+            message = f"监听暂时无法访问：{inaccessible}" if inaccessible else "监听中"
+            if self.watch_status.text() != message:
+                self.watch_status.setText(message)
 
     def sort_results(self):
         order = Qt.DescendingOrder if self.sort_direction.currentIndex() else Qt.AscendingOrder
@@ -320,11 +378,12 @@ class MainWindow(QMainWindow):
     def filter_results(self):
         label = self.status_group.checkedButton().text()
         status = None if label == "全部" else DetectionStatus(label)
-        self.results.proxy.set_filter(status, self.search.text())
+        self.search.setPlaceholderText(f"搜索{self.search_mode.currentText()}")
+        self.results.proxy.set_filter(status, self.search.text(), search_parameters=self.search_mode.currentData())
         self.update_matches()
 
     def update_matches(self):
-        self.no_matches.setVisible(bool(self.counts) and not self.results.count())
+        self.no_matches.setVisible(any(self.counts.values()) and not self.results.count())
 
     def update_summary(self, state):
         self.update_matches()
@@ -342,6 +401,9 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.scan_timer.stop()
         self.scan_session = None
+        if state != ScanState.FINISHED or self.traversal.inaccessible:
+            self.scan_scope = None
+        self.update_watch()
 
 
 def main() -> None:

@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from PIL import Image, PngImagePlugin
 
@@ -53,6 +55,70 @@ def test_status_and_filename_filter_remove_hidden_selections(qtbot, window):
     assert filenames(window) == ["art2.png"]
     window.status_buttons["全部"].click()
     assert len(filenames(window)) == 4
+    assert window.selection_count.text() == "已选 0 张"
+
+
+def test_search_generation_parameters_in_scanned_gallery(qtbot, tmp_path):
+    canvas = {"nodes": [], "links": [], "name": "Night Trail"}
+    prompt = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "A Night Trail in snow"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "Soft Focus"}},
+        "3": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "BaseXL.safetensors"}},
+        "4": {"class_type": "LoraLoader", "inputs": {"lora_name": "Silver", "model": ["3", 0]}},
+        "5": {"class_type": "LoraLoaderModelOnly", "inputs": {"lora_name": "Grain", "model": ["4", 0]}},
+        "6": {"class_type": "KSampler", "inputs": {
+            "positive": ["1", 0], "negative": ["2", 0], "model": ["5", 0],
+            "seed": 91234, "steps": 47, "cfg": 6.75, "sampler_name": "euler_ancestral",
+        }},
+        "7": {"class_type": "KSamplerAdvanced", "inputs": {"noise_seed": 89012}},
+    }
+    for name, metadata in (
+        ("001.png", {"prompt": prompt, "workflow": canvas}),
+        ("002.png", {"prompt": {
+            "1": prompt["1"], "2": {"class_type": "KSampler", "inputs": {"positive": ["1", 0]}},
+        }}),
+        ("canvas.png", {"workflow": canvas}),
+        ("night.png", {}),
+        ("unknown.png", {"prompt": {"1": {"class_type": "Custom", "inputs": {"text": "Night Trail"}}}}),
+    ):
+        info = PngImagePlugin.PngInfo()
+        for key, value in metadata.items():
+            info.add_text(key, json.dumps(value))
+        Image.new("RGB", (8, 8)).save(tmp_path / name, pnginfo=info)
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.directory.setText(str(tmp_path))
+    window.show()
+    window.start_button.click()
+    qtbot.waitUntil(window.start_button.isEnabled)
+
+    window.search.setText("NIGHT")
+    assert filenames(window) == ["night.png"]
+    window.search_mode.setCurrentText("生成参数")
+    assert filenames(window) == ["001.png", "002.png"]
+    for query in ("sOfT fOcUs", "basexl", "silver", "grain", "123", "47", "6.75", "ANCESTRAL", "890"):
+        window.search.setText(query)
+        assert filenames(window) == ["001.png"], query
+    for query in ("KSampler", "Seed", "Silver、Grain", "Night snow"):
+        window.search.setText(query)
+        assert not filenames(window), query
+
+    window.search.setText("nIGHT tRAIL")
+    window.sort_direction.setCurrentText("降序")
+    assert filenames(window) == ["002.png", "001.png"]
+    window.results.selectAll()
+    window.status_buttons["包含工作流"].click()
+    assert filenames(window) == ["001.png"]
+    assert window.selection_count.text() == "已选 1 张"
+    window.search.clear()
+    assert filenames(window) == ["canvas.png", "001.png"]
+    assert window.selection_count.text() == "已选 1 张"
+    window.status_buttons["全部"].click()
+    assert filenames(window) == ["unknown.png", "night.png", "canvas.png", "002.png", "001.png"]
+    window.search.setText("NIGHT")
+    window.search_mode.setCurrentText("文件名")
+    assert filenames(window) == ["night.png"]
     assert window.selection_count.text() == "已选 0 张"
 
 

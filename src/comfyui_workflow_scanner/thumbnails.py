@@ -29,6 +29,7 @@ ENTRY_NAME = re.compile(r"[0-9a-f]{64}\.thumb")
 class ThumbnailKey(NamedTuple):
     source: SourceRevision
     render_size: int
+    read_deferred: bool = False
 
 
 def is_redirect(info):

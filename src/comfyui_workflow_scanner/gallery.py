@@ -1,12 +1,13 @@
 from collections import OrderedDict
 from math import ceil, isqrt
+from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QMimeData, QModelIndex, QObject, QRect, QRunnable,
                             QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
 from PySide6.QtGui import QColor, QDrag, QImage
 from PySide6.QtWidgets import QListView, QStyle, QStyledItemDelegate
 
-from .scanner import DetectionStatus, ScanResult
+from .scanner import DetectionStatus, ScanResult, SourceRevision
 from .thumbnails import MAX_SIZE, ThumbnailKey, load_thumbnail
 
 
@@ -33,6 +34,7 @@ class GalleryModel(QAbstractListModel):
     def __init__(self, parent):
         super().__init__(parent)
         self._results: list[ScanResult] = []
+        self._rows: dict[Path, int] = {}
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._results)
@@ -59,13 +61,55 @@ class GalleryModel(QAbstractListModel):
     def clear(self):
         self.beginResetModel()
         self._results.clear()
+        self._rows.clear()
         self.endResetModel()
 
     def append(self, results):
         first = len(self._results)
         self.beginInsertRows(QModelIndex(), first, first + len(results) - 1)
         self._results.extend(results)
+        self._rows.update((result.path, row) for row, result in enumerate(results, first))
         self.endInsertRows()
+
+    def revisions(self):
+        # A deferred read still belongs to the gallery, but the watcher must retry its revision.
+        return {result.path: None if result.read_deferred else result.revision for result in self._results}
+
+    def synchronize(self, changes: dict[Path, ScanResult | None]) -> list[ScanResult]:
+        previous, additions, removals = [], [], []
+        for path, result in changes.items():
+            row = self._rows.get(path)
+            if row is None:
+                if result is not None:
+                    additions.append(result)
+                continue
+            previous.append(self._results[row])
+            if result is None:
+                removals.append(row)
+            else:
+                self._results[row] = result
+                index = self.index(row, 0)
+                self.dataChanged.emit(index, index, [Qt.DisplayRole, Qt.UserRole, TIME_ROLE, SIZE_ROLE])
+        if removals:
+            self._remove_rows(removals)
+        if additions:
+            self.append(additions)
+        return previous
+
+    def _remove_rows(self, rows):
+        rows.sort()
+        first_removed = rows[0]
+        while rows:
+            first = last = rows.pop()
+            while rows and rows[-1] == first - 1:
+                first = rows.pop()
+            self.beginRemoveRows(QModelIndex(), first, last)
+            for result in self._results[first:last + 1]:
+                del self._rows[result.path]
+            del self._results[first:last + 1]
+            self.endRemoveRows()
+        for row in range(first_removed, len(self._results)):
+            self._rows[self._results[row].path] = row
 
 
 class ThumbnailJob(QRunnable):
@@ -127,6 +171,7 @@ class CardDelegate(QStyledItemDelegate):
 class GalleryProxy(QSortFilterProxyModel):
     status = None
     query = ""
+    search_parameters = False
 
     def data(self, index, role=Qt.DisplayRole):
         if role != Qt.ToolTipRole or not index.isValid():
@@ -142,14 +187,20 @@ class GalleryProxy(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row, parent):
         result = self.sourceModel().index(row, 0, parent).data(Qt.UserRole)
-        return ((self.status is None or result.status == self.status)
-                and self.query in result.path.name.casefold())
+        if self.status is not None and result.status != self.status:
+            return False
+        if not self.query:
+            return True
+        if self.search_parameters:
+            return any(self.query in value for value in result.parameter_values)
+        return self.query in result.path.name.casefold()
 
-    def set_filter(self, status, query):
+    def set_filter(self, status, query, *, search_parameters=False):
         if hasattr(self, "endFilterChange"):
             self.beginFilterChange()
         self.status = status
         self.query = query.casefold()
+        self.search_parameters = search_parameters
         if hasattr(self, "endFilterChange"):
             self.endFilterChange(self.Direction.Rows)
         else:
@@ -184,7 +235,7 @@ class Gallery(QListView):
         self.setResizeMode(QListView.Adjust)
         self.setUniformItemSizes(True)
         self.setItemDelegate(CardDelegate(self))
-        for signal in (self.proxy.rowsInserted, self.proxy.rowsRemoved, self.proxy.modelReset,
+        for signal in (self.proxy.rowsInserted, self.proxy.rowsRemoved, self.proxy.dataChanged, self.proxy.modelReset,
                        self.proxy.layoutChanged):
             signal.connect(self._viewport_changed)
 
@@ -195,7 +246,7 @@ class Gallery(QListView):
         self._viewport_changed()
 
     def _thumbnail_key(self, result):
-        return ThumbnailKey(result.revision, self._render_size)
+        return ThumbnailKey(result.revision, self._render_size, result.read_deferred)
 
     def thumbnail_for(self, result):
         key = self._thumbnail_key(result)
@@ -262,11 +313,10 @@ class Gallery(QListView):
         if render_size != self._render_size:
             self._render_size = render_size
             self.viewport().update()
-        self._visible = {ThumbnailKey(source, render_size): item for source, item in visible.items()}
+        self._visible = {self._thumbnail_key(item[0]): item for item in visible.values()}
         self._neighbors = {
-            ThumbnailKey(source, render_size): item
-            for source, item in sorted(neighbors.items(), key=lambda entry: abs(
-                entry[1][1].center().y() - viewport.center().y()))
+            self._thumbnail_key(item[0]): item
+            for item in sorted(neighbors.values(), key=lambda item: abs(item[1].center().y() - viewport.center().y()))
         }
         self._requested.clear()
         self._dispatch_requests()
@@ -361,3 +411,9 @@ class Gallery(QListView):
     def add_results(self, results: list[ScanResult]):
         if results:
             self.items.append(results)
+
+    def watched_revisions(self) -> dict[Path, SourceRevision | None]:
+        return self.items.revisions()
+
+    def apply_watch_changes(self, changes: dict[Path, ScanResult | None]) -> list[ScanResult]:
+        return self.items.synchronize(changes)

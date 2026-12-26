@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-workflow-scanner"
-version = "0.1.0"
+version = "0.2.0"
 description = "Offline ComfyUI workflow image scanner"
 license = "MIT"
 license-files = ["LICENSE"]
